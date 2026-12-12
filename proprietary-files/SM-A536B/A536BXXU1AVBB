@@ -1,8 +1,3 @@
-#
-# SPDX-FileCopyrightText: Majaahh
-# SPDX-License-Identifier: Apache-2.0
-#
-
 # Audio - Firmware
 vendor/firmware/APDV_AUDIO_SLSI.bin
 vendor/firmware/AP_AUDIO_SLSI.bin

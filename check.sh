@@ -1,9 +1,7 @@
 #!/bin/bash
 # shellcheck disable=SC1090,SC2115,SC2317
-#
-# SPDX-FileCopyrightText: Majaahh
+# SPDX-FileCopyrightText: Maja Błaszczak
 # SPDX-License-Identifier: Apache-2.0
-#
 
 # [
 _PRINT_USAGE()
@@ -449,32 +447,24 @@ fi
 echo "Generating basic proprietary-files list"
 mapfile -t TEEGRIS_BLOBS < <(find "$FW_OUT_DIR/vendor/tee" -type f | sed -e "s|$FW_OUT_DIR/vendor/tee/||" -e "s|^\./||" | sort)
 
-{
-    echo "#"
-    echo "# SPDX-FileCopyrightText: Majaahh"
-    echo "# SPDX-License-Identifier: Apache-2.0"
-    echo "#"
-} > "$PROPRIETARY_FILES_FILE"
+: > "$PROPRIETARY_FILES_FILE"
 
 if [[ ${#AUDIO_BLOBS[@]} -gt 0 ]]; then
-    {
-        echo ""
-        echo "# Audio - Firmware"
-    } >> "$PROPRIETARY_FILES_FILE"
+    echo "# Audio - Firmware" >> "$PROPRIETARY_FILES_FILE"
     WRITE_BLOB_ENTRIES "$PROPRIETARY_FILES_FILE" "vendor/firmware" "" "${AUDIO_BLOBS[@]}"
 fi
 if [[ ${#FIRMWARE_BLOBS[@]} -gt 0 ]]; then
-    {
-        echo ""
-        echo "# Firmware"
-    } >> "$PROPRIETARY_FILES_FILE"
+    if [[ -s "$PROPRIETARY_FILES_FILE" ]]; then
+        echo "" >> "$PROPRIETARY_FILES_FILE"
+    fi
+    echo "# Firmware" >> "$PROPRIETARY_FILES_FILE"
     WRITE_BLOB_ENTRIES "$PROPRIETARY_FILES_FILE" "vendor/firmware" "" "${FIRMWARE_BLOBS[@]}"
 fi
 
-{
-    echo ""
-    echo "# Security - TEEgris - Firmware" >> "$PROPRIETARY_FILES_FILE"
-} >> "$PROPRIETARY_FILES_FILE"
+if [[ -s "$PROPRIETARY_FILES_FILE" ]]; then
+    echo "" >> "$PROPRIETARY_FILES_FILE"
+fi
+echo "# Security - TEEgris - Firmware" >> "$PROPRIETARY_FILES_FILE"
 for i in "${TEEGRIS_BLOBS[@]}"; do
     echo "vendor/tee/$i" >> "$PROPRIETARY_FILES_FILE"
 done
@@ -561,14 +551,7 @@ for i in "${TEEGRIS_BLOBS[@]}"; do
 done
 
 echo "Generating basic file_context-vendor"
-{
-    echo "#"
-    echo "# SPDX-FileCopyrightText: Majaahh"
-    echo "# SPDX-License-Identifier: Apache-2.0"
-    echo "#"
-    echo ""
-    echo "/vendor/tee u:object_r:tee_file:s0"
-} > "$FILE_CONTEXT_FILE"
+echo "/vendor/tee u:object_r:tee_file:s0" > "$FILE_CONTEXT_FILE"
 
 for i in "${TEEGRIS_BLOBS[@]}"; do
     echo "/vendor/tee/$i u:object_r:tee_file:s0" >> "$FILE_CONTEXT_FILE"
@@ -585,14 +568,7 @@ for i in "${TEEGRIS_BLOBS[@]}"; do
 done
 
 echo "Generating basic fs_config-vendor"
-{
-    echo "#"
-    echo "# SPDX-FileCopyrightText: Majaahh"
-    echo "# SPDX-License-Identifier: Apache-2.0"
-    echo "#"
-    echo ""
-    echo "vendor/tee 0 2000 755 capabilities=0x0"
-} > "$FS_CONFIG_FILE"
+echo "vendor/tee 0 2000 755 capabilities=0x0" > "$FS_CONFIG_FILE"
 
 for i in "${TEEGRIS_BLOBS[@]}"; do
     echo "vendor/tee/$i 0 0 644 capabilities=0x0" >> "$FS_CONFIG_FILE"

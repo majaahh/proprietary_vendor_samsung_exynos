@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-#
-# SPDX-FileCopyrightText: Majaahh
+# SPDX-FileCopyrightText: Maja Błaszczak
 # SPDX-License-Identifier: Apache-2.0
-#
 
 import json
 
