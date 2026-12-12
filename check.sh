@@ -6,103 +6,131 @@
 # [
 _PRINT_USAGE()
 {
-    echo "Usage: scripts/check <MODEL/CSC> [arguments]"
+    echo "Usage: ./check.sh <MODEL/CSC> [arguments]"
     echo "Arguments:"
     echo "--check-only    Checks if current contains latest/forced firmwares only"
     echo "-f,--force      Forces dirs overwrite"
-    echo "--wifi-only     Marks device as Wi-Fi only"
     echo "-u,--upload     Commits and uploads to GitHub"
-    echo "-f,--firmware   Forces specific firmware"
+    echo "--firmware      Forces specific firmware"
 }
 
 WRITE_BLOB_ENTRIES()
 {
-    local OUT="$1"
-    local PREFIX="$2"
-    local WITH_SHA="$3"
+    local SRC_PREFIX="$1"
+    local DST_PREFIX="$2"
+    local MODE="$3"
     shift 3
 
-    local SRC_PREFIX DST_PREFIX
-    local SHA
-
-    if [[ "$PREFIX" == *:* ]]; then
-        SRC_PREFIX="${PREFIX%%:*}"
-        DST_PREFIX="${PREFIX#*:}"
-    else
-        SRC_PREFIX="vendor/firmware"
-        DST_PREFIX="$PREFIX"
-    fi
-
+    local i SRC_PATH DST_PATH SHA
     for i in "$@"; do
-        local SRC_PATH="${SRC_PREFIX}/${i}"
-        local DST_PATH="${DST_PREFIX}/${i}"
+        SRC_PATH="$SRC_PREFIX/$i"
+        DST_PATH="$DST_PREFIX/$i"
+        SHA=""
 
-        if [[ "$WITH_SHA" == "true" ]]; then
-            if [[ -f "$FW_OUT_DIR/$SRC_PATH" ]]; then
-                SHA="|$(sha1sum "$FW_OUT_DIR/$SRC_PATH" | awk '{print $1}')"
-            else
-                SHA=""
-            fi
-        else
-            SHA=""
+        if [[ "$MODE" == "pinned" ]] && [[ -f "$FW_OUT_DIR/$SRC_PATH" ]]; then
+            SHA="$(sha1sum -- "$FW_OUT_DIR/$SRC_PATH")" || return 1
+            SHA="|${SHA%% *}"
         fi
 
-        if [[ "$PREFIX" == *:* ]]; then
-            echo "${SRC_PATH}:${DST_PATH}${SHA}" >> "$OUT"
+        if [[ "$MODE" == "relocated" ]]; then
+            echo "$SRC_PATH:$DST_PATH" || return 1
         else
-            echo "${DST_PATH}${SHA}" >> "$OUT"
+            echo "$DST_PATH$SHA" || return 1
         fi
     done
 }
 
 APPEND_CURRENT_FIRMWARE()
 {
-    local CURRENT_FILE="$1"
+    local FILE="$1"
     local ENTRY="$2"
-    local TMP
+    local ENTRIES=()
+    local SORT_KEYS=()
+    local VERSION
+    local SORTED
+    local TMP_FILE
 
-    mkdir -p "$(dirname "$CURRENT_FILE")"
+    mkdir -p "${FILE%/*}" || return 1
+    if [ ! -f "$FILE" ]; then
+        echo "$ENTRY" > "$FILE"
+        return
+    fi
 
-    if [[ -f "$CURRENT_FILE" ]]; then
-        TMP="$(mktemp)"
-        {
-            printf '%s\n' "$ENTRY"
-            cat "$CURRENT_FILE"
-        } | awk -F/ '
-        {
-            fw = $NF
+    mapfile -t ENTRIES < "$FILE" || return 1
+    for i in "$ENTRY" "${ENTRIES[@]}"; do
+        VERSION="${i##*/}"
+        if [ "${#VERSION}" -gt "5" ]; then
+            VERSION="${VERSION: -5}"
+        fi
+        SORT_KEYS+=("$VERSION $i")
+    done
 
-            code = substr(fw, length(fw)-4)
+    SORTED="$(sort -r -u < <(printf '%s\n' "${SORT_KEYS[@]}"))" || return 1
 
-            os    = substr(code,1,1)
-            year  = substr(code,2,1)
-            month = substr(code,3,1)
-            incr  = substr(code,4)
+    TMP_FILE="$(mktemp)" || return 1
+    if ! cut -d " " -f 2- <<< "$SORTED" > "$TMP_FILE" || \
+            ! chmod --reference="$FILE" "$TMP_FILE" || \
+            ! mv -f "$TMP_FILE" "$FILE"; then
+        rm -f "$TMP_FILE"
+        return 1
+    fi
 
-            printf "%s %s %s %s | %s\n", os, year, month, incr, $0
-        }' \
-        | sort -r \
-        | cut -d'|' -f2- \
-        | sed 's/^ //' \
-        | uniq > "$TMP"
+    return 0
+}
 
-        mv "$TMP" "$CURRENT_FILE"
+GET_RELEASE_STATE()
+{
+    local STATE
+    if STATE="$(gh release view "$TAG" "${REPO_ARGS[@]}" --json isDraft --jq '.isDraft' 2>&1)"; then
+        echo "$STATE"
+    elif [[ "$STATE" == "release not found" ]]; then
+        echo "missing"
     else
-        printf '%s\n' "$ENTRY" > "$CURRENT_FILE"
+        echo "$STATE" >&2
+        return 1
     fi
 }
 
-UPLOAD_RELEASE_ASSET()
+PUSH_FIRMWARE_UPDATE()
 {
-    local DIR="$1"
-    local NAME
-    NAME="$(basename "$DIR")"
+    local REMOTE_HEAD REMOTE_TAG LAST_HEAD="" LAST_TAG="" TAG_COMMIT
+    local i
+    local -a REFS
 
-    if grep -Fxq "$NAME" <<< "$EXISTING_RELEASE_ASSETS"; then
-        return 0
-    fi
+    for i in {1..5}; do
+        git fetch --no-tags origin "refs/heads/$BRANCH" || return 1
+        REMOTE_HEAD="$(git rev-parse FETCH_HEAD)" || return 1
+        REMOTE_TAG="$(git ls-remote --refs origin "refs/tags/$TAG")" || return 1
+        if [[ "$REMOTE_HEAD" == "$LAST_HEAD" ]] && [[ "$REMOTE_TAG" == "$LAST_TAG" ]]; then
+            return 1
+        fi
 
-    gh release upload "$TAG" "$DIR" --repo "$REPO" || exit 1
+        if ! git merge-base --is-ancestor "$REMOTE_HEAD" HEAD; then
+            if ! git rebase --no-autostash "${REBASE_ARGS[@]}" "$REMOTE_HEAD"; then
+                git rebase --abort
+                return 1
+            fi
+        fi
+
+        REFS=("HEAD:refs/heads/$BRANCH")
+        if [[ -z "$REMOTE_TAG" ]]; then
+            TAG_COMMIT="$(git log -1 --format=%H -S"$FIRMWARE" -- "$CURRENT_FILE")" || return 1
+            if [[ -z "$TAG_COMMIT" ]]; then
+                echo "Cannot find the commit that records $FIRMWARE" >&2
+                return 1
+            fi
+            REFS+=("$TAG_COMMIT:refs/tags/$TAG")
+        fi
+
+        if git push --atomic origin "${REFS[@]}"; then
+            return 0
+        fi
+        LAST_HEAD="$REMOTE_HEAD"
+        LAST_TAG="$REMOTE_TAG"
+    done
+
+    echo "Could not publish $TAG after five push attempts" >&2
+    return 1
 }
 
 STRING="$1"
@@ -111,7 +139,7 @@ AP_TAR=""
 BL_TAR=""
 CSC_TAR=""
 BOARD=""
-BL_LOCK=false
+BL_LOCK=""
 OUT_FILES=()
 OUT_FILES_COMPRESSED=()
 PROPRIETARY_FILES_FILE=""
@@ -124,7 +152,6 @@ SKIP_DOWNLOAD=false
 FORCE=false
 UPLOAD=false
 FIRMWARE=""
-LATEST_FW=""
 CHECK_ONLY=false
 SRC_DIR="$(pwd)"
 OUT_DIR="$SRC_DIR/out"
@@ -150,17 +177,15 @@ elif [[ "${#CSC}" != "3" ]]; then
     exit 1
 fi
 
-LATEST_FW="$(asgard checkupdate "$MODEL" "$CSC")"
-
 shift
-while [[ "$1" == "-"* ]]; do
+while [[ "$#" -gt 0 ]]; do
     if [[ "$1" == "--check-only" ]]; then
         CHECK_ONLY=true
-    elif [[ "$1" == "-f" ]] || [[ "$2" == "--force" ]]; then
+    elif [[ "$1" == "-f" ]] || [[ "$1" == "--force" ]]; then
         FORCE=true
     elif [[ "$1" == "--firmware" ]]; then
-        if [[ -z "$2" ]]; then
-            echo "Missing argument for $1"
+        if [[ -z "$2" ]] || [[ "$2" == "-"* ]]; then
+            echo "Missing argument for $1" >&2
             exit 1
         fi
         FIRMWARE="$2"
@@ -177,7 +202,12 @@ while [[ "$1" == "-"* ]]; do
 done
 
 if [[ -z "$FIRMWARE" ]]; then
-    FIRMWARE="$LATEST_FW"
+    FIRMWARE="$(asgard-rs checkupdate "$MODEL" "$CSC")" || exit 1
+fi
+
+if [[ ! "$FIRMWARE" =~ ^[[:alnum:]]+/[[:alnum:]]+(/[[:alnum:]]*){0,2}$ ]]; then
+    echo "Invalid firmware: $FIRMWARE" >&2
+    exit 1
 fi
 
 LATEST_SHORTVERSION="$(echo "$FIRMWARE" | cut -d'/' -f1)"
@@ -190,22 +220,33 @@ OMC="$(echo "$FIRMWARE" \
         | sed "s/^$(echo "$MODEL" | sed -E 's/^SM-//; s/-//g')//" \
         | cut -c1-3)"
 
-if ! $FORCE && [[ -d "$FW_OUT_DIR" ]]; then
-    echo "Firmware out dir exists, use -f to overwrite"
-    exit 1
+CURRENT_FILE="$SRC_DIR/current/${MODEL}_${CSC}_${OMC}"
+TAG="${LATEST_SHORTVERSION}_${CSC}_${OMC}"
+REPO_ARGS=()
+if [[ -n "${REPO:-${GITHUB_REPOSITORY:-}}" ]]; then
+    REPO_ARGS=(--repo "${REPO:-$GITHUB_REPOSITORY}")
 fi
 
-if [[ -f "$SRC_DIR/current/${MODEL}_${CSC}_${OMC}" ]]; then
-    if grep -Fxq "$FIRMWARE" "$SRC_DIR/current/${MODEL}_${CSC}_${OMC}"; then
-        UPDATE=false
+if [[ -f "$CURRENT_FILE" ]] && grep -Fxq "$FIRMWARE" "$CURRENT_FILE"; then
+    UPDATE=false
+    if $UPLOAD || { $CHECK_ONLY && [[ -n "$GITHUB_ACTIONS" ]]; }; then
+        RELEASE_STATE="$(GET_RELEASE_STATE)" || exit 1
+        if [[ "$RELEASE_STATE" != "false" ]]; then
+            UPDATE=true
+        fi
     fi
 fi
 
 if $CHECK_ONLY || ! $UPDATE; then
     if [[ -n "$GITHUB_ACTIONS" ]] && $UPDATE; then
-        echo "update=1" >> "$GITHUB_ENV"
+        echo "update=1" >> "$GITHUB_ENV" || exit 1
     fi
     exit 0
+fi
+
+if ! $FORCE && [[ -d "$FW_OUT_DIR" ]]; then
+    echo "Firmware out dir exists, use --force to reuse it"
+    exit 1
 fi
 
 if [[ -d "$FW_DIR" ]]; then
@@ -219,19 +260,10 @@ if [[ -d "$FW_DIR" ]]; then
 fi
 
 if ! $SKIP_DOWNLOAD; then
+    ZIP_FILE="$TMP_DIR/${LATEST_SHORTVERSION}_${LATEST_CSCVERSION}.zip"
+    mkdir -p "$TMP_DIR" || exit 1
     for i in {1..10}; do
-        if [[ -d "$FW_DIR" ]]; then
-            rm -rf "$TMP_DIR"
-        fi
-        mkdir -p "$TMP_DIR"
-
-        asgard download "$MODEL" "$CSC" --firmware "$FIRMWARE" -o "$TMP_DIR" --decrypt || {
-            rm -rf "$TMP_DIR"
-            exit 1
-        }
-        STATUS=$?
-
-        if [[ $STATUS == 0 ]]; then
+        if asgard-rs download "$MODEL" "$CSC" --firmware "$FIRMWARE" -o "$ZIP_FILE.enc4" --decrypt --resume; then
             break
         fi
 
@@ -241,16 +273,14 @@ if ! $SKIP_DOWNLOAD; then
 
         sleep 5
     done
-fi
 
-if [[ -d "$TMP_DIR" ]]; then
-    if [[ "$(find "$TMP_DIR" -name "*.zip" | tail -n 1)" ]]; then
-        if [[ -d "$FW_DIR" ]]; then
-            rm -rf "$FW_DIR"
-        fi
-        mkdir -p "$FW_DIR"
-        unzip "$(find "$TMP_DIR" -name "*.zip" | tail -n 1)" -d "$FW_DIR" && rm -rf "$TMP_DIR" || exit 1
+    if [[ ! -f "$ZIP_FILE" ]]; then
+        echo "Downloaded firmware ZIP not found" >&2
+        exit 1
     fi
+    rm -rf "$FW_DIR" || exit 1
+    mkdir -p "$FW_DIR" || exit 1
+    unzip "$ZIP_FILE" -d "$FW_DIR" && rm -rf "$TMP_DIR" || exit 1
 fi
 
 AP_TAR="$(find "$FW_DIR" -name "AP*")"
@@ -258,12 +288,12 @@ BL_TAR="$(find "$FW_DIR" -name "BL*")"
 CSC_TAR="$(find "$FW_DIR" -name "CSC*")"
 
 if [[ ! -d "$FW_OUT_DIR" ]]; then
-    mkdir -p "$FW_OUT_DIR"
+    mkdir -p "$FW_OUT_DIR" || exit 1
 fi
 
-if [[ ! "$(find "$FW_OUT_DIR" -maxdepth 1 -type f -name "*.pit")"  ]]; then
-   echo "Extracting PIT"
-   tar --wildcards --exclude="*/*" -C "$FW_OUT_DIR" -xf "$CSC_TAR" "*.pit" || exit 1 
+if [[ -z "$(find "$FW_OUT_DIR" -maxdepth 1 -type f -name "*.pit" -print -quit)" ]]; then
+    echo "Extracting PIT"
+    tar --wildcards --exclude="*/*" -C "$FW_OUT_DIR" -xf "$CSC_TAR" "*.pit" || exit 1
 fi
 
 if [[ ! -f "$FW_OUT_DIR/${LATEST_SHORTVERSION}_patched_vbmeta.tar" ]]; then
@@ -362,12 +392,12 @@ for i in "product" "vendor"; do
     rm -rf "$TMP_DIR" || exit 1
 done
 
-BOARD="$(cat "$FW_OUT_DIR/board.txt")"
+BOARD="$(tr -d '\r' < "$FW_OUT_DIR/board.txt")" || exit 1
+BL_LIST="$(tar -tf "$BL_TAR")" || exit 1
 
 if [[ ! -f "$FW_OUT_DIR/${LATEST_SHORTVERSION}_kernel.tar" ]] || [[ ! -f "$FW_OUT_DIR/${LATEST_SHORTVERSION}_kernel_compressed.tar" ]]; then
     FILES=("boot.img" "dtbo.img" "init_boot.img" "vendor_boot.img" "recovery.img")
-    BL_LIST="$(tar -tf "$BL_TAR")"
-    AP_LIST="$(tar -tf "$AP_TAR")"
+    AP_LIST="$(tar -tf "$AP_TAR")" || exit 1
 
     if [[ ! -d "$TMP_DIR" ]]; then
         mkdir -p "$TMP_DIR" || exit 1
@@ -402,193 +432,151 @@ if [[ ! -f "$FW_OUT_DIR/${LATEST_SHORTVERSION}_kernel.tar" ]] || [[ ! -f "$FW_OU
         rm -f "$FW_OUT_DIR/${LATEST_SHORTVERSION}_kernel_compressed.tar" || exit 1
     fi
 
-    echo "Creating kernel zip"
+    echo "Creating kernel tar"
     ( cd "$TMP_DIR" && tar cf "$FW_OUT_DIR/${LATEST_SHORTVERSION}_kernel.tar" "${OUT_FILES[@]}" && rm -f "${OUT_FILES[@]}" || exit 1 ) || exit 1
 
-    echo "Creating kernel zip with compressed images"
+    echo "Creating kernel tar with compressed images"
     ( cd "$TMP_DIR" && tar cf "$FW_OUT_DIR/${LATEST_SHORTVERSION}_kernel_compressed.tar" "${OUT_FILES_COMPRESSED[@]}" && rm -f "${OUT_FILES_COMPRESSED[@]}" || exit 1 ) || exit 1
 
     rm -rf "$TMP_DIR" || exit 1
 fi
 
-if [[ ! -d "$TMP_DIR" ]]; then
-    mkdir -p "$TMP_DIR" || exit 1
+if grep -Fxq "sboot.bin.lz4" <<< "$BL_LIST"; then
+    BOOT_ARGS="$(
+        set -o pipefail
+        tar -xOf "$BL_TAR" "sboot.bin.lz4" | lz4 -dc | strings -a | sed -n '/androidboot\./p'
+    )" || exit 1
+
+    if grep -Fq "androidboot.warranty_bit=" <<< "$BOOT_ARGS"; then
+        echo "Checking bootloader lock status"
+        BL_LOCK=false
+        if grep -Fq "androidboot.other" <<< "$BOOT_ARGS"; then
+            BL_LOCK=true
+        fi
+    fi
 fi
 
-echo "Checking bootloader lock status"
-BL_LOCK=false
-
-tar -C "$TMP_DIR" -xf "$BL_TAR" "sboot.bin.lz4" || exit 1
-lz4 --rm -q -f -d "$TMP_DIR/sboot.bin.lz4" "$TMP_DIR/sboot.bin" || exit 1
-
-if strings "$TMP_DIR/sboot.bin" | grep -q androidboot.other; then
-    BL_LOCK=true
+if $UPLOAD; then
+    BRANCH="$(git symbolic-ref --quiet --short HEAD)" || {
+        echo "Detached HEAD; cannot determine current branch" >&2
+        exit 1
+    }
+    git fetch --no-tags origin "refs/heads/$BRANCH" || exit 1
+    git merge --ff-only FETCH_HEAD || exit 1
 fi
-
-rm -f "$TMP_DIR/sboot.bin"
 
 PROPRIETARY_FILES_FILE="$SRC_DIR/proprietary-files/$MODEL/$LATEST_SHORTVERSION"
 FILE_CONTEXT_FILE="$SRC_DIR/file_context/$MODEL/$LATEST_SHORTVERSION"
 FS_CONFIG_FILE="$SRC_DIR/fs_config/$MODEL/$LATEST_SHORTVERSION"
 
-if [[ ! -d "$SRC_DIR/proprietary-files/$MODEL" ]]; then
-    mkdir -p "$SRC_DIR/proprietary-files/$MODEL"
-fi
-if [[ ! -d "$SRC_DIR/file_context/$MODEL" ]]; then
-    mkdir -p "$SRC_DIR/file_context/$MODEL"
-fi
-if [[ ! -d "$SRC_DIR/fs_config/$MODEL" ]]; then
-    mkdir -p "$SRC_DIR/fs_config/$MODEL"
-fi
+mkdir -p "${PROPRIETARY_FILES_FILE%/*}" "${FILE_CONTEXT_FILE%/*}" "${FS_CONFIG_FILE%/*}" || exit 1
 if [[ -f "$SRC_DIR/configs/$BOARD.sh" ]]; then
-    source "$SRC_DIR/configs/$BOARD.sh"
+    source "$SRC_DIR/configs/$BOARD.sh" || exit 1
+fi
+
+if [[ -d "$FW_OUT_DIR/vendor/tee" ]]; then
+    TEEGRIS_FILES="$(find "$FW_OUT_DIR/vendor/tee" -type f -printf '%P\n')" || exit 1
+    if [[ -n "$TEEGRIS_FILES" ]]; then
+        mapfile -t TEEGRIS_BLOBS < <(sort <<< "$TEEGRIS_FILES")
+    fi
 fi
 
 echo "Generating basic proprietary-files list"
-mapfile -t TEEGRIS_BLOBS < <(find "$FW_OUT_DIR/vendor/tee" -type f | sed -e "s|$FW_OUT_DIR/vendor/tee/||" -e "s|^\./||" | sort)
-
-: > "$PROPRIETARY_FILES_FILE"
-
-if [[ ${#AUDIO_BLOBS[@]} -gt 0 ]]; then
-    echo "# Audio - Firmware" >> "$PROPRIETARY_FILES_FILE"
-    WRITE_BLOB_ENTRIES "$PROPRIETARY_FILES_FILE" "vendor/firmware" "" "${AUDIO_BLOBS[@]}"
-fi
-if [[ ${#FIRMWARE_BLOBS[@]} -gt 0 ]]; then
-    if [[ -s "$PROPRIETARY_FILES_FILE" ]]; then
-        echo "" >> "$PROPRIETARY_FILES_FILE"
-    fi
-    echo "# Firmware" >> "$PROPRIETARY_FILES_FILE"
-    WRITE_BLOB_ENTRIES "$PROPRIETARY_FILES_FILE" "vendor/firmware" "" "${FIRMWARE_BLOBS[@]}"
-fi
-
-if [[ -s "$PROPRIETARY_FILES_FILE" ]]; then
-    echo "" >> "$PROPRIETARY_FILES_FILE"
-fi
-echo "# Security - TEEgris - Firmware" >> "$PROPRIETARY_FILES_FILE"
-for i in "${TEEGRIS_BLOBS[@]}"; do
-    echo "vendor/tee/$i" >> "$PROPRIETARY_FILES_FILE"
-done
-
 {
-    echo "" >> "$PROPRIETARY_FILES_FILE"
-    echo "# Pinned" >> "$PROPRIETARY_FILES_FILE"
-} >> "$PROPRIETARY_FILES_FILE"
-if [[ ${#AUDIO_BLOBS[@]} -gt 0 ]]; then
-    {
+    if [[ ${#AUDIO_BLOBS[@]} -gt 0 ]]; then
+        echo "# Audio - Firmware"
+        WRITE_BLOB_ENTRIES "vendor/firmware" "vendor/firmware" "" "${AUDIO_BLOBS[@]}" || exit 1
+        echo ""
+    fi
+    if [[ ${#FIRMWARE_BLOBS[@]} -gt 0 ]]; then
+        echo "# Firmware"
+        WRITE_BLOB_ENTRIES "vendor/firmware" "vendor/firmware" "" "${FIRMWARE_BLOBS[@]}" || exit 1
+        echo ""
+    fi
+    echo "# Security - TEEgris - Firmware"
+    WRITE_BLOB_ENTRIES "vendor/tee" "vendor/tee" "" "${TEEGRIS_BLOBS[@]}" || exit 1
+
+    echo ""
+    echo "# Pinned"
+    if [[ ${#AUDIO_BLOBS[@]} -gt 0 ]]; then
         echo ""
         echo "# Audio - Firmware - from $MODEL - $LATEST_SHORTVERSION"
-    } >> "$PROPRIETARY_FILES_FILE"
-    WRITE_BLOB_ENTRIES "$PROPRIETARY_FILES_FILE" "vendor/firmware" true "${AUDIO_BLOBS[@]}"
-fi
-if [[ ${#FIRMWARE_BLOBS[@]} -gt 0 ]]; then
-    {
+        WRITE_BLOB_ENTRIES "vendor/firmware" "vendor/firmware" pinned "${AUDIO_BLOBS[@]}" || exit 1
+    fi
+    if [[ ${#FIRMWARE_BLOBS[@]} -gt 0 ]]; then
         echo ""
         echo "# Firmware - from $MODEL - $LATEST_SHORTVERSION"
-    } >> "$PROPRIETARY_FILES_FILE"
-    WRITE_BLOB_ENTRIES "$PROPRIETARY_FILES_FILE" "vendor/firmware" true "${FIRMWARE_BLOBS[@]}"
-fi
-
-{
+        WRITE_BLOB_ENTRIES "vendor/firmware" "vendor/firmware" pinned "${FIRMWARE_BLOBS[@]}" || exit 1
+    fi
     echo ""
     echo "# Security - TEEgris - Firmware - from $MODEL - $LATEST_SHORTVERSION"
-} >> "$PROPRIETARY_FILES_FILE"
-for i in "${TEEGRIS_BLOBS[@]}"; do
-    echo "vendor/tee/$i|$(sha1sum "$FW_OUT_DIR/vendor/tee/$i" | awk '{print $1}')" >> "$PROPRIETARY_FILES_FILE"
-done
+    WRITE_BLOB_ENTRIES "vendor/tee" "vendor/tee" pinned "${TEEGRIS_BLOBS[@]}" || exit 1
 
-{
     echo ""
     echo "# Pinned with path to model"
-} >> "$PROPRIETARY_FILES_FILE"
-if [[ ${#AUDIO_BLOBS[@]} -gt 0 ]]; then
-    {
+    if [[ ${#AUDIO_BLOBS[@]} -gt 0 ]]; then
         echo ""
         echo "# Audio - Firmware - from $MODEL - $LATEST_SHORTVERSION"
-    } >> "$PROPRIETARY_FILES_FILE"
-    WRITE_BLOB_ENTRIES "$PROPRIETARY_FILES_FILE" "vendor/firmware/$MODEL" true "${AUDIO_BLOBS[@]}"
-fi
-if [[ ${#FIRMWARE_BLOBS[@]} -gt 0 ]]; then
-    {
+        WRITE_BLOB_ENTRIES "vendor/firmware" "vendor/firmware/$MODEL" pinned "${AUDIO_BLOBS[@]}" || exit 1
+    fi
+    if [[ ${#FIRMWARE_BLOBS[@]} -gt 0 ]]; then
         echo ""
         echo "# Firmware - from $MODEL - $LATEST_SHORTVERSION"
-    } >> "$PROPRIETARY_FILES_FILE"
-    WRITE_BLOB_ENTRIES "$PROPRIETARY_FILES_FILE" "vendor/firmware/$MODEL" true "${FIRMWARE_BLOBS[@]}"
-fi
-
-{
+        WRITE_BLOB_ENTRIES "vendor/firmware" "vendor/firmware/$MODEL" pinned "${FIRMWARE_BLOBS[@]}" || exit 1
+    fi
     echo ""
     echo "# Security - TEEgris - Firmware - from $MODEL - $LATEST_SHORTVERSION"
-} >> "$PROPRIETARY_FILES_FILE"
-for i in "${TEEGRIS_BLOBS[@]}"; do
-    echo "vendor/firmware/tee/$MODEL/$i|$(sha1sum "$FW_OUT_DIR/vendor/tee/$i" | awk '{print $1}')" >> "$PROPRIETARY_FILES_FILE"
-done
+    WRITE_BLOB_ENTRIES "vendor/tee" "vendor/firmware/tee/$MODEL" pinned "${TEEGRIS_BLOBS[@]}" || exit 1
 
-{
     echo ""
     echo "# With path to model"
-} >> "$PROPRIETARY_FILES_FILE"
-if [[ ${#AUDIO_BLOBS[@]} -gt 0 ]]; then
-    {
+    if [[ ${#AUDIO_BLOBS[@]} -gt 0 ]]; then
         echo ""
         echo "# Audio - Firmware"
-    } >> "$PROPRIETARY_FILES_FILE"
-    WRITE_BLOB_ENTRIES "$PROPRIETARY_FILES_FILE" "vendor/firmware:vendor/firmware/$MODEL" "" "${AUDIO_BLOBS[@]}"
-fi
-if [[ ${#FIRMWARE_BLOBS[@]} -gt 0 ]]; then
-    {
+        WRITE_BLOB_ENTRIES "vendor/firmware" "vendor/firmware/$MODEL" relocated "${AUDIO_BLOBS[@]}" || exit 1
+    fi
+    if [[ ${#FIRMWARE_BLOBS[@]} -gt 0 ]]; then
         echo ""
         echo "# Firmware"
-    } >> "$PROPRIETARY_FILES_FILE"
-    WRITE_BLOB_ENTRIES "$PROPRIETARY_FILES_FILE" "vendor/firmware:vendor/firmware/$MODEL" "" "${FIRMWARE_BLOBS[@]}"
-fi
-
-{
+        WRITE_BLOB_ENTRIES "vendor/firmware" "vendor/firmware/$MODEL" relocated "${FIRMWARE_BLOBS[@]}" || exit 1
+    fi
     echo ""
     echo "# Security - TEEgris - Firmware"
-} >> "$PROPRIETARY_FILES_FILE"
-for i in "${TEEGRIS_BLOBS[@]}"; do
-    echo "vendor/tee/$i:vendor/firmware/tee/$MODEL/$i" >> "$PROPRIETARY_FILES_FILE"
-done
+    WRITE_BLOB_ENTRIES "vendor/tee" "vendor/firmware/tee/$MODEL" relocated "${TEEGRIS_BLOBS[@]}" || exit 1
+} > "$PROPRIETARY_FILES_FILE" || exit 1
 
 echo "Generating basic file_context-vendor"
-echo "/vendor/tee u:object_r:tee_file:s0" > "$FILE_CONTEXT_FILE"
-
-for i in "${TEEGRIS_BLOBS[@]}"; do
-    echo "/vendor/tee/$i u:object_r:tee_file:s0" >> "$FILE_CONTEXT_FILE"
-done
-
 {
+    echo "/vendor/tee u:object_r:tee_file:s0"
+    for i in "${TEEGRIS_BLOBS[@]}"; do
+        echo "/vendor/tee/$i u:object_r:tee_file:s0"
+    done
     echo ""
     echo "# Path to model"
     echo "/vendor/firmware/tee/$MODEL u:object_r:tee_file:s0"
-} >> "$FILE_CONTEXT_FILE"
-
-for i in "${TEEGRIS_BLOBS[@]}"; do
-    echo "/vendor/firmware/tee/$MODEL/$i u:object_r:tee_file:s0" >> "$FILE_CONTEXT_FILE"
-done
+    for i in "${TEEGRIS_BLOBS[@]}"; do
+        echo "/vendor/firmware/tee/$MODEL/$i u:object_r:tee_file:s0"
+    done
+} > "$FILE_CONTEXT_FILE" || exit 1
 
 echo "Generating basic fs_config-vendor"
-echo "vendor/tee 0 2000 755 capabilities=0x0" > "$FS_CONFIG_FILE"
-
-for i in "${TEEGRIS_BLOBS[@]}"; do
-    echo "vendor/tee/$i 0 0 644 capabilities=0x0" >> "$FS_CONFIG_FILE"
-done
-
 {
+    echo "vendor/tee 0 2000 755 capabilities=0x0"
+    for i in "${TEEGRIS_BLOBS[@]}"; do
+        echo "vendor/tee/$i 0 0 644 capabilities=0x0"
+    done
     echo ""
     echo "# Path to model"
     echo "vendor/firmware/tee/$MODEL 0 2000 755 capabilities=0x0"
-} >> "$FS_CONFIG_FILE"
-
-for i in "${TEEGRIS_BLOBS[@]}"; do
-    echo "vendor/firmware/tee/$MODEL/$i 0 0 644 capabilities=0x0" >> "$FS_CONFIG_FILE"
-done
+    for i in "${TEEGRIS_BLOBS[@]}"; do
+        echo "vendor/firmware/tee/$MODEL/$i 0 0 644 capabilities=0x0"
+    done
+} > "$FS_CONFIG_FILE" || exit 1
 
 {
     echo "Android Version: $(cat "$FW_OUT_DIR/android.txt")"
     echo "Board: $BOARD"
-    # TODO
-    if [[ "$BOARD" != "s5e8865" ]] && [[ "$BOARD" != "s5e9965" ]]; then
+    if [[ -n "$BL_LOCK" ]]; then
         echo "Bootloader Lock: $BL_LOCK"
     fi
     echo "Security Patch Level: $(cat "$FW_OUT_DIR/spl.txt")"
@@ -596,71 +584,56 @@ done
     echo "CSC version: $LATEST_CSCVERSION"
 } > "$FW_OUT_DIR/versions.txt"
 
-if [[ -n "$GITHUB_ACTIONS" ]]; then
-    git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-    git config --local user.name "github-actions[bot]"
-fi
-
-BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-if [[ "$BRANCH" == "HEAD" ]]; then
-    echo "Detached HEAD; cannot determine current branch." >&2
-    exit 1
-fi
-
 if ! $UPLOAD; then
     exit 0
 fi
 
-git pull origin "$BRANCH" --ff-only
-
-TAG="${LATEST_SHORTVERSION}_${CSC}_${OMC}"
-
-APPEND_CURRENT_FIRMWARE "$SRC_DIR/current/${MODEL}_${CSC}_${OMC}" "$FIRMWARE"
-
-git add \
-    "$SRC_DIR/current/${MODEL}_${CSC}_${OMC}" \
-    "$PROPRIETARY_FILES_FILE" \
-    "$FILE_CONTEXT_FILE" \
-    "$FS_CONFIG_FILE" || exit 1
-
-if ! git diff --cached --quiet; then
-    if [[ "$(whoami)" == "Maja" ]]; then
-        git commit -s -S -m "exynos: $MODEL: $LATEST_SHORTVERSION ($CSC)" || exit 1
-    else
-        git commit -m "exynos: $MODEL: $LATEST_SHORTVERSION ($CSC)" || exit 1
-    fi
+if [[ -n "$GITHUB_ACTIONS" ]]; then
+    git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com" || exit 1
+    git config --local user.name "github-actions[bot]" || exit 1
 fi
 
-gh release delete "$TAG" --repo "$REPO" -y 2>/dev/null || true
-git push origin --delete "$TAG" 2>/dev/null || true
-git tag -d "$TAG" 2>/dev/null || true
+APPEND_CURRENT_FIRMWARE "$CURRENT_FILE" "$FIRMWARE" || exit 1
 
-git tag "$TAG" || exit 1
+UPDATE_FILES=("$CURRENT_FILE" "$PROPRIETARY_FILES_FILE" "$FILE_CONTEXT_FILE" "$FS_CONFIG_FILE")
+git add -- "${UPDATE_FILES[@]}" || exit 1
 
-git push origin "$BRANCH" || {
-    git pull origin "$BRANCH" --ff-only || exit 1
-    git push origin "$BRANCH" || exit 1
-}
+COMMIT_ARGS=()
+REBASE_ARGS=()
+if [[ "$(whoami)" == "Maja" ]]; then
+    COMMIT_ARGS=(-s -S)
+    REBASE_ARGS=(-S)
+fi
+if ! git diff --cached --quiet -- "${UPDATE_FILES[@]}"; then
+    git commit "${COMMIT_ARGS[@]}" -m "exynos: $MODEL: $LATEST_SHORTVERSION ($CSC)" -- "${UPDATE_FILES[@]}" || exit 1
+fi
 
-git push origin "$TAG" || exit 1
+PUSH_FIRMWARE_UPDATE || exit 1
+
+RELEASE_STATE="$(GET_RELEASE_STATE)" || exit 1
+if [[ "$RELEASE_STATE" == "false" ]]; then
+    exit 0
+fi
 
 RELEASE_NAME="$LATEST_SHORTVERSION - $MODEL - $CSC - $OMC"
-
-gh release create "$TAG" \
-    --repo "$REPO" \
-    --title "$RELEASE_NAME" \
-    --notes-file "$FW_OUT_DIR/versions.txt" || exit 1
-
-for i in "$BL_TAR" \
-    "$(find "$FW_DIR" -name "CP*")" \
-    "$(find "$FW_DIR" -name "HOME_CSC*")"; do
-    if [[ -f "$i" ]]; then
-        UPLOAD_RELEASE_ASSET "$i"
-    fi
-done
-
-while read -r i; do
-    if [[ -f "$i" ]]; then
-        UPLOAD_RELEASE_ASSET "$i"
-    fi
+RELEASE_ASSETS=("$BL_TAR")
+while IFS= read -r i; do
+    RELEASE_ASSETS+=("$i")
+done < <(find "$FW_DIR" -type f \( -name 'CP*' -o -name 'HOME_CSC*' \))
+while IFS= read -r i; do
+    RELEASE_ASSETS+=("$i")
 done < <(find "$FW_OUT_DIR" -maxdepth 1 -type f -size -2147483647c ! -name '*.txt')
+
+if [[ "$RELEASE_STATE" == "missing" ]]; then
+    gh release create "$TAG" "${RELEASE_ASSETS[@]}" "${REPO_ARGS[@]}" \
+        --verify-tag --title "$RELEASE_NAME" --notes-file "$FW_OUT_DIR/versions.txt" || exit 1
+else
+    EXISTING_ASSETS="$(gh release view "$TAG" "${REPO_ARGS[@]}" --json assets \
+        --jq '.assets[] | select(.state == "uploaded") | .name')" || exit 1
+    for i in "${RELEASE_ASSETS[@]}"; do
+        if ! grep -Fxq "${i##*/}" <<< "$EXISTING_ASSETS"; then
+            gh release upload "$TAG" "$i" "${REPO_ARGS[@]}" --clobber || exit 1
+        fi
+    done
+    gh release edit "$TAG" "${REPO_ARGS[@]}" --draft=false || exit 1
+fi

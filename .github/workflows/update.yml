@@ -19,6 +19,10 @@ on:
 jobs:
   update:
     runs-on: ubuntu-24.04
+    env:
+      MODEL: ${{ inputs.model }}
+      CSC: ${{ inputs.csc }}
+      FIRMWARE: ${{ inputs.fw }}
 
     concurrency:
       group: >-
@@ -30,13 +34,15 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Install dependencies
         run: |
           sudo apt-get update > /dev/null
           sudo apt-get install -y \
               7zip android-sdk-libsparse-utils f2fs-tools \
-              liblz4-tool python3 rsync unzip zip > /dev/null
+              liblz4-tool rsync unzip zip > /dev/null
           kernel="$(uname -r)"
           if (( ${kernel%%.*} < 7 )); then
             sudo apt-get install -y "linux-modules-extra-${kernel}" > /dev/null
@@ -44,14 +50,23 @@ jobs:
             sudo apt-get install -y "linux-modules-${kernel}" > /dev/null
           fi
           sudo modprobe f2fs
-          pip3 install asgard-fus > /dev/null
+
+      - name: Install asgard-rs
+        run: |
+          cd "$RUNNER_TEMP" || exit 1
+          ARCHIVE="asgard-rs-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 "https://gitlab.com/ducttape3/asgard-rs/-/releases/permalink/latest/downloads/$ARCHIVE" -o "$ARCHIVE"
+          tar -xzf "$ARCHIVE" asgard-rs
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: Compare current firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ -n "${{ inputs.fw }}" ]]; then
-            ./check.sh "${{ inputs.model }}/${{ inputs.csc }}" --check-only --firmware "${{ inputs.fw }}" || exit 1
+          if [[ -n "$FIRMWARE" ]]; then
+            ./check.sh "$MODEL/$CSC" --check-only --firmware "$FIRMWARE"
           else
-            ./check.sh "${{ inputs.model }}/${{ inputs.csc }}" --check-only || exit 1
+            ./check.sh "$MODEL/$CSC" --check-only
           fi
 
       - name: Cleanup space
@@ -63,12 +78,11 @@ jobs:
 
       - name: Update current firmware
         if: env.update == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sudo apt-get install -y gh > /dev/null
-          echo "${{ secrets.GITHUB_TOKEN }}" | gh auth login --with-token
-
-          if [[ -n "${{ inputs.fw }}" ]]; then
-            ./check.sh "${{ inputs.model }}/${{ inputs.csc }}" --upload --firmware "${{ inputs.fw }}"
+          if [[ -n "$FIRMWARE" ]]; then
+            ./check.sh "$MODEL/$CSC" --upload --firmware "$FIRMWARE"
           else
-            ./check.sh "${{ inputs.model }}/${{ inputs.csc }}" --upload
+            ./check.sh "$MODEL/$CSC" --upload
           fi
