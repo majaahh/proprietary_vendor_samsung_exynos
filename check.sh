@@ -91,6 +91,79 @@ GET_RELEASE_STATE()
     fi
 }
 
+# https://github.com/salvogiangri/UN1CA/blob/3.2.1/scripts/utils/common_utils.sh#L561
+READ_BYTES_AT()
+{
+    local FILE="$1"
+    local OFFSET="$2"
+    local BYTES="$3"
+    if [ ! -f "$FILE" ]; then
+        echo "File not found: $FILE" >&2
+        return 1
+    fi
+
+    local FILE_SIZE
+    FILE_SIZE="$(wc -c "$FILE" | cut -d " " -f 1)" || return 1
+    if ! [[ "$OFFSET" =~ ^[0-9]+$ ]] || [[ "$OFFSET" -gt "$FILE_SIZE" ]]; then
+        echo "Offset value not valid: $OFFSET" >&2
+        return 1
+    fi
+    if ! [[ "$BYTES" =~ ^[0-9]+$ ]] || [[ "$BYTES" -gt "$((FILE_SIZE - OFFSET))" ]]; then
+        echo "Bytes value not valid: $BYTES" >&2
+        return 1
+    fi
+
+    local READ
+    local LENGTH
+    READ="$(xxd -p -l "$BYTES" --skip "$OFFSET" "$FILE")" || return 1
+    LENGTH="${#READ}"
+
+    while [[ "$LENGTH" -gt 0 ]]; do
+        echo -n "${READ:$LENGTH-2:2}"
+        LENGTH="$((LENGTH - 2))"
+    done
+    echo ""
+}
+
+EXTRACT_IMAGE()
+{
+    local PARTITION="$1"
+    local DEST="$2"
+    local MAGIC DIR
+
+    DIR="$(dirname "$DEST")"
+
+    for f in "$AP_TAR" "$CSC_TAR"; do
+        for j in "$PARTITION.img" "$PARTITION.img.ext4" "$PARTITION.img.lz4"; do
+            if ! tar tf "$f" "$j" &> /dev/null; then
+                continue
+            fi
+
+            echo "Extracting $j from $(basename "$f")"
+            rm -f "$DEST" || return 1
+            tar xf "$f" -C "$DIR" "$j" || return 1
+            if [[ "$j" == *.lz4 ]]; then
+                echo "Decompressing $j"
+                lz4 -d --rm "$DIR/$j" "$DEST" || return 1
+            elif [[ "$DIR/$j" != "$DEST" ]]; then
+                mv -f "$DIR/$j" "$DEST" || return 1
+            fi
+
+            # https://android.googlesource.com/platform/system/core/+/refs/tags/android-15.0.0_r1/libsparse/sparse_format.h#39
+            MAGIC="$(READ_BYTES_AT "$DEST" "0" "4")" || return 1
+            if [[ "$MAGIC" == "ed26ff3a" ]]; then
+                echo "Unsparsing $(basename "$DEST")"
+                simg2img "$DEST" "$DIR/unsparse_$PARTITION.img" || return 1
+                mv -f "$DIR/unsparse_$PARTITION.img" "$DEST" || return 1
+            fi
+            return 0
+        done
+    done
+
+    echo "Missing $PARTITION image in AP and CSC archives" >&2
+    return 1
+}
+
 PUSH_FIRMWARE_UPDATE()
 {
     local REMOTE_HEAD REMOTE_TAG LAST_HEAD="" LAST_TAG="" TAG_COMMIT
@@ -286,6 +359,7 @@ fi
 AP_TAR="$(find "$FW_DIR" -name "AP*")"
 BL_TAR="$(find "$FW_DIR" -name "BL*")"
 CSC_TAR="$(find "$FW_DIR" -name "CSC*")"
+AP_LIST="$(tar -tf "$AP_TAR")" || exit 1
 
 if [[ ! -d "$FW_OUT_DIR" ]]; then
     mkdir -p "$FW_OUT_DIR" || exit 1
@@ -318,16 +392,12 @@ if [[ ! -f "$FW_OUT_DIR/${LATEST_SHORTVERSION}_patched_vbmeta.tar" ]]; then
     fi
 fi
 
-if [[ ! -f "$FW_OUT_DIR/super.img" ]]; then
-    echo "Extracting super image"
-    mkdir -p "$TMP_DIR"
-    tar -C "$TMP_DIR" -xf "$AP_TAR" "super.img.lz4" || exit 1
-
-    echo "Decompressing super image"
-    lz4 --rm -q -f -d "$TMP_DIR/super.img.lz4" "$TMP_DIR/super.img" || exit 1
-
-    echo "Converting super to image"
-    simg2img "$TMP_DIR/super.img" "$TMP_DIR/super_raw.img" && mv -f "$TMP_DIR/super_raw.img" "$FW_OUT_DIR/super.img" || exit 1
+HAS_SUPER=false
+if grep -Fxq "super.img.lz4" <<< "$AP_LIST"; then
+    HAS_SUPER=true
+    if [[ ! -f "$FW_OUT_DIR/super.img" ]]; then
+        EXTRACT_IMAGE super "$FW_OUT_DIR/super.img" || exit 1
+    fi
 fi
 
 for i in "product" "vendor"; do
@@ -342,12 +412,19 @@ for i in "product" "vendor"; do
 
     mkdir -p "$FW_OUT_DIR/$i" "$TMP_DIR/mount" || exit 1
 
-    if ! "$SRC_DIR/tools/lpunpack" -p "$i" "$FW_OUT_DIR/super.img" "$TMP_DIR"; then
-        "$SRC_DIR/tools/lpunpack" -p "${i}_a" "$FW_OUT_DIR/super.img" "$TMP_DIR" || {
-            rm -rf "$FW_OUT_DIR/$i"
-            exit 1
-        }
-        mv "$TMP_DIR/${i}_a.img" "$TMP_DIR/$i.img" || {
+    if $HAS_SUPER; then
+        if ! "$SRC_DIR/tools/lpunpack" -p "$i" "$FW_OUT_DIR/super.img" "$TMP_DIR"; then
+            "$SRC_DIR/tools/lpunpack" -p "${i}_a" "$FW_OUT_DIR/super.img" "$TMP_DIR" || {
+                rm -rf "$FW_OUT_DIR/$i"
+                exit 1
+            }
+            mv "$TMP_DIR/${i}_a.img" "$TMP_DIR/$i.img" || {
+                rm -rf "$FW_OUT_DIR/$i"
+                exit 1
+            }
+        fi
+    else
+        EXTRACT_IMAGE "$i" "$TMP_DIR/$i.img" || {
             rm -rf "$FW_OUT_DIR/$i"
             exit 1
         }
@@ -397,7 +474,6 @@ BL_LIST="$(tar -tf "$BL_TAR")" || exit 1
 
 if [[ ! -f "$FW_OUT_DIR/${LATEST_SHORTVERSION}_kernel.tar" ]] || [[ ! -f "$FW_OUT_DIR/${LATEST_SHORTVERSION}_kernel_compressed.tar" ]]; then
     FILES=("boot.img" "dtbo.img" "init_boot.img" "vendor_boot.img" "recovery.img")
-    AP_LIST="$(tar -tf "$AP_TAR")" || exit 1
 
     if [[ ! -d "$TMP_DIR" ]]; then
         mkdir -p "$TMP_DIR" || exit 1

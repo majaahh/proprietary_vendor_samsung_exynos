@@ -42,7 +42,7 @@ jobs:
           sudo apt-get update > /dev/null
           sudo apt-get install -y \
               7zip android-sdk-libsparse-utils f2fs-tools \
-              liblz4-tool rsync unzip zip > /dev/null
+              liblz4-tool rsync unzip xxd zip > /dev/null
           kernel="$(uname -r)"
           if (( ${kernel%%.*} < 7 )); then
             sudo apt-get install -y "linux-modules-extra-${kernel}" > /dev/null
